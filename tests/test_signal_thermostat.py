@@ -426,6 +426,24 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed.native_value, 0)
         self.assertEqual(failing.status, "error")
 
+    async def test_threshold_sensor_reflects_settings_with_unavailable_input(self):
+        controller = self.make_controller(FakeHass(signal="unavailable"), enabled=False)
+        threshold = sensor_module.ValveThresholdSensor(controller, "valve_threshold", "Threshold")
+        self.assertEqual(threshold.native_value, 10)
+        self.assertEqual(threshold._attr_native_unit_of_measurement, "%")
+
+        for value in (0, 100):
+            with self.subTest(value=value):
+                settings = models.Settings.from_mapping(
+                    settings_data(enabled=False, threshold=value)
+                )
+                previous_notifications = controller.hass.notifications
+                controller.async_apply_settings(settings)
+                self.assertEqual(threshold.native_value, value)
+                self.assertGreater(controller.hass.notifications, previous_notifications)
+                await controller._evaluation_task
+                self.assertEqual(controller.hass.calls, [])
+
     async def test_diagnostic_entities_are_registered_per_entry(self):
         hass = FakeHass()
         first = self.make_controller(hass, enabled=False)
@@ -438,7 +456,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await sensor_module.async_setup_entry(hass, first.entry, entities.extend)
         first_ids = {entity._attr_unique_id for entity in entities}
         diagnostics = [entity for entity in entities if isinstance(entity, sensor_module.DiagnosticSensor)]
-        self.assertEqual(len(diagnostics), 5)
+        self.assertEqual(len(diagnostics), 6)
         self.assertTrue(all(entity._attr_entity_category == "diagnostic" for entity in diagnostics))
         self.assertEqual(len(first_ids), len(entities))
         other_entities = []
@@ -446,6 +464,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first_ids.isdisjoint(entity._attr_unique_id for entity in other_entities))
         self.assertIn("test_control_status", first_ids)
         self.assertIn("test_target_temperature", first_ids)
+        self.assertIn("test_valve_threshold", first_ids)
 
     async def test_rapid_demand_updates_coalesce_and_never_switch_on_stale_demand(self):
         controller = self.make_controller()

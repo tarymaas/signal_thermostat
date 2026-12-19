@@ -22,6 +22,7 @@ async def async_setup_entry(
         ControlStatusSensor(controller, "control_status", "Control status"),
         InputDemandSensor(controller, "input_demand", "Input demand"),
         CalculatedValveSensor(controller, "calculated_valve", "Calculated valve demand"),
+        ValveThresholdSensor(controller, "valve_threshold", "Valve position threshold"),
         DesiredFurnaceSensor(controller, "desired_furnace", "Desired furnace state"),
         ObservedValveSensor(controller, "observed_valve", "Observed valve opening"),
         ObservedFurnaceSensor(controller, "observed_furnace", "Observed furnace state"),
@@ -95,6 +96,14 @@ class CalculatedValveSensor(DiagnosticSensor):
     @property
     def native_value(self) -> float | None:
         return self._demand()
+
+
+class ValveThresholdSensor(DiagnosticSensor):
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    @property
+    def native_value(self) -> float:
+        return self.controller.settings.threshold
 
 
 class DesiredFurnaceSensor(DiagnosticSensor):

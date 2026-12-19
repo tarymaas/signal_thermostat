@@ -41,6 +41,8 @@ One device exposes:
   optional scaling.
 - **Calculated valve demand** (`sensor`, diagnostic): the demand after scaling,
   as a percentage.
+- **Valve position threshold** (`sensor`, diagnostic): the configured furnace
+  threshold as a percentage of calculated valve demand.
 - **Desired furnace state** (`sensor`, diagnostic): `on` when calculated demand
   is above the threshold, otherwise `off`.
 - **Observed valve opening** and **Observed furnace state** (`sensor`,
