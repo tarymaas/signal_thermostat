@@ -1,0 +1,427 @@
+"""Focused domain/controller tests; Home Assistant IO is simulated, not loaded."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "signal_thermostat"
+PACKAGE = "_signal_thermostat_tests"
+package = ModuleType(PACKAGE)
+package.__path__ = [str(ROOT)]
+sys.modules[PACKAGE] = package
+
+
+def load_module(name):
+    full_name = f"{PACKAGE}.{name}"
+    spec = importlib.util.spec_from_file_location(full_name, ROOT / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+const = load_module("const")
+models = load_module("models")
+
+
+class SimulatedHomeAssistantError(Exception):
+    pass
+
+
+def track(hass, *_args):
+    subscription = SimpleNamespace(active=True)
+    hass.subscriptions.append(subscription)
+
+    def unsubscribe():
+        subscription.active = False
+
+    return unsubscribe
+
+
+def dispatch(hass, _signal):
+    hass.notifications += 1
+
+
+def module(name, **attributes):
+    result = ModuleType(name)
+    result.__dict__.update(attributes)
+    return result
+
+
+class FakeEntity:
+    pass
+
+
+class FakeFlow:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__()
+
+
+# These shims isolate production code from the unavailable HA installation.
+# Tests below do not claim to validate HA's selectors, discovery, or native UI.
+framework = {
+    "homeassistant": module("homeassistant"),
+    "homeassistant.const": module(
+        "homeassistant.const", EVENT_HOMEASSISTANT_STARTED="started"
+    ),
+    "homeassistant.core": module(
+        "homeassistant.core", callback=lambda function: function, HomeAssistant=object
+    ),
+    "homeassistant.exceptions": module(
+        "homeassistant.exceptions", HomeAssistantError=SimulatedHomeAssistantError
+    ),
+    "homeassistant.helpers": module("homeassistant.helpers", selector=SimpleNamespace()),
+    "homeassistant.helpers.dispatcher": module(
+        "homeassistant.helpers.dispatcher",
+        async_dispatcher_send=dispatch,
+        async_dispatcher_connect=track,
+    ),
+    "homeassistant.helpers.event": module(
+        "homeassistant.helpers.event",
+        async_track_state_change_event=track,
+        async_track_time_interval=track,
+    ),
+    "homeassistant.helpers.entity": module(
+        "homeassistant.helpers.entity", Entity=FakeEntity, DeviceInfo=dict,
+        EntityCategory=SimpleNamespace(DIAGNOSTIC="diagnostic"),
+    ),
+    "homeassistant.helpers.entity_platform": module(
+        "homeassistant.helpers.entity_platform", AddEntitiesCallback=object
+    ),
+    "homeassistant.config_entries": module(
+        "homeassistant.config_entries", ConfigEntry=object, ConfigFlow=FakeFlow,
+        ConfigFlowResult=dict, OptionsFlow=FakeFlow,
+    ),
+    "homeassistant.util": module("homeassistant.util"),
+    "homeassistant.util.unit_conversion": module(
+        "homeassistant.util.unit_conversion",
+        TemperatureConverter=SimpleNamespace(
+            convert=lambda value, _source, target: value if target == "\u00b0C" else value * 1.8 + 32
+        ),
+    ),
+    "homeassistant.components": module("homeassistant.components"),
+    "homeassistant.components.number": module(
+        "homeassistant.components.number",
+        NumberEntity=type("NumberEntity", (FakeEntity,), {}),
+        NumberMode=SimpleNamespace(BOX="box"),
+    ),
+    "homeassistant.components.select": module(
+        "homeassistant.components.select",
+        SelectEntity=type("SelectEntity", (FakeEntity,), {}),
+    ),
+    "homeassistant.components.sensor": module(
+        "homeassistant.components.sensor",
+        SensorEntity=type("SensorEntity", (FakeEntity,), {}),
+        SensorDeviceClass=SimpleNamespace(TEMPERATURE="temperature"),
+    ),
+    "homeassistant.components.switch": module(
+        "homeassistant.components.switch",
+        SwitchEntity=type("SwitchEntity", (FakeEntity,), {}),
+    ),
+    "probatio": module("probatio", Schema=object),
+}
+with patch.dict(sys.modules, framework):
+    controller_module = load_module("controller")
+    flow_module = load_module("config_flow")
+    load_module("entity")
+    select_module = load_module("select")
+    number_module = load_module("number")
+    sensor_module = load_module("sensor")
+    switch_module = load_module("switch")
+
+
+def settings_data(**overrides):
+    data = {
+        "name": "Test thermostat",
+        const.CONF_SIGNAL: "sensor.demand",
+        const.CONF_TRV: "number.valve",
+        const.CONF_FURNACE: "switch.furnace",
+        const.CONF_SCALE: True,
+        const.CONF_THRESHOLD: 10,
+        const.CONF_MIN_ON: 10,
+        const.CONF_MIN_OFF: 10,
+        const.CONF_ENABLED: True,
+        const.CONF_ACTIVE: "preset_1",
+        const.CONF_UNIT: "\u00b0C",
+    }
+    for preset_id, (name, temperature) in zip(const.PRESET_IDS, const.DEFAULT_PRESETS):
+        data[f"{preset_id}_name"] = name
+        data[f"{preset_id}_temperature"] = temperature
+    return {**data, **overrides}
+
+
+def state(value, elapsed=600, **attributes):
+    return SimpleNamespace(
+        state=str(value), attributes=attributes,
+        last_changed=datetime.now(timezone.utc) - timedelta(seconds=elapsed),
+    )
+
+
+class FakeHass:
+    def __init__(self, signal="0.2", furnace="off", elapsed=600):
+        self.values = {
+            "sensor.demand": state(signal),
+            "number.valve": state(0, min=0, max=100),
+            "switch.furnace": state(furnace, elapsed),
+        }
+        self.states = SimpleNamespace(get=self.values.get)
+        self.subscriptions = []
+        self.notifications = 0
+        self.created_tasks = 0
+        self.is_running = True
+        self.calls = []
+        self.failure = None
+        self.valve_hook = None
+        self.entries = []
+        self.services = SimpleNamespace(async_call=self.async_call)
+        self.config_entries = SimpleNamespace(
+            async_update_entry=self.update_entry, async_entries=lambda _domain: self.entries
+        )
+        self.bus = SimpleNamespace(async_listen_once=lambda *args: track(self, *args))
+
+    def async_create_task(self, coroutine):
+        self.created_tasks += 1
+        return asyncio.create_task(coroutine)
+
+    def update_entry(self, entry, *, options):
+        entry.options = options
+
+    async def async_call(self, domain, service, data, *, blocking):
+        assert blocking
+        self.calls.append((domain, service, data))
+        if self.failure:
+            raise SimulatedHomeAssistantError(self.failure)
+        if domain == "number":
+            if self.valve_hook:
+                await self.valve_hook()
+            self.values[data["entity_id"]] = state(data["value"], min=0, max=100)
+        else:
+            self.values[data["entity_id"]] = state(
+                "on" if service == "turn_on" else "off", elapsed=0
+            )
+
+
+class ModelTests(unittest.TestCase):
+    def test_scaling_threshold_equality_and_minimum_boundaries(self):
+        settings = models.Settings.from_mapping(settings_data())
+        for furnace, signal, transition in [
+            ("off", "0.10001", True), ("on", "0.1", False),
+            ("on", "0.09999", False), ("off", "0.1", None),
+            ("on", "0", False), ("off", "1", True),
+        ]:
+            for elapsed in [0, 599.999, 600, 601]:
+                with self.subTest(furnace=furnace, signal=signal, elapsed=elapsed):
+                    plan = models.control_plan(settings, signal, furnace, elapsed)
+                    self.assertAlmostEqual(plan.demand_percent, float(signal) * 100)
+                    self.assertEqual(plan.furnace_on, transition if elapsed >= 600 else None)
+        unscaled = models.Settings.from_mapping(settings_data(scale_signal=False))
+        self.assertEqual(models.control_plan(unscaled, 15, "off", 600).demand_percent, 15)
+
+    def test_independent_minimum_times_and_zero(self):
+        settings = models.Settings.from_mapping(settings_data(
+            minimum_on_minutes=20, minimum_off_minutes=2
+        ))
+        self.assertTrue(models.control_plan(settings, 0.2, "off", 120).furnace_on)
+        self.assertIsNone(models.control_plan(settings, 0.05, "on", 120).furnace_on)
+        immediate = models.Settings.from_mapping(settings_data(
+            minimum_on_minutes=0, minimum_off_minutes=0
+        ))
+        self.assertTrue(models.control_plan(immediate, 0.2, "off", 0).furnace_on)
+        self.assertFalse(models.control_plan(immediate, 0.05, "on", 0).furnace_on)
+
+    def test_invalid_signal_and_configuration_are_explicit_errors(self):
+        settings = models.Settings.from_mapping(settings_data())
+        for signal in [None, {}, True, "unknown", "unavailable", "nan", "inf", -0.1, 1.01]:
+            with self.subTest(signal=signal), self.assertRaises(models.ControlError):
+                models.control_plan(settings, signal, "off", 600)
+        for overrides in [
+            {"preset_2_name": " Home "}, {"preset_1_name": " "},
+            {"preset_1_temperature": float("nan")}, {"minimum_on_minutes": -1},
+            {"enabled": "false"}, {"active_preset": "missing"},
+            {"trv_entity": "climate.valve"}, {"signal_entity": "sensor.invalid/id"},
+        ]:
+            with self.subTest(overrides=overrides), self.assertRaises(models.SettingsError):
+                models.Settings.from_mapping(settings_data(**overrides))
+
+    def test_form_validation_rejects_missing_controls_ranges_and_shared_owners(self):
+        hass = FakeHass()
+        self.assertEqual(flow_module._validate(hass, settings_data())["preset_1_name"], "Home")
+        hass.values["number.valve"].attributes["max"] = 99
+        with self.assertRaises(models.SettingsError) as error:
+            flow_module._validate(hass, settings_data())
+        self.assertEqual(error.exception.code, "invalid_trv_range")
+        hass.values["number.valve"].attributes["max"] = 100
+        hass.entries = [SimpleNamespace(entry_id="other", data=settings_data(), options={})]
+        with self.assertRaises(models.SettingsError) as error:
+            flow_module._validate(hass, settings_data())
+        self.assertEqual(error.exception.code, "entity_in_use")
+        flow_module._validate(hass, settings_data(), entry_id="other")
+        del hass.values["sensor.demand"]
+        with self.assertRaises(models.SettingsError) as error:
+            flow_module._validate(hass, settings_data(), entry_id="other")
+        self.assertEqual(error.exception.code, "entity_not_found")
+
+
+class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    def make_controller(self, hass=None, **overrides):
+        hass = hass or FakeHass()
+        entry = SimpleNamespace(entry_id="test", data=settings_data(**overrides), options={})
+        controller = controller_module.ThermostatController(
+            hass, entry, models.Settings.from_mapping(entry.data)
+        )
+        controller._stopped = False
+        return controller
+
+    async def test_disabled_controller_and_startup_do_not_touch_hardware(self):
+        controller = self.make_controller(enabled=False)
+        await controller.async_evaluate()
+        self.assertEqual(controller.hass.calls, [])
+        self.assertEqual(controller.status, "disabled")
+        controller = self.make_controller()
+        controller.hass.is_running = False
+        await controller.async_evaluate()
+        self.assertEqual(controller.hass.calls, [])
+        controller.hass.is_running = True
+        await controller.async_evaluate()
+        self.assertEqual([call[:2] for call in controller.hass.calls], [
+            ("number", "set_value"), ("switch", "turn_on")
+        ])
+
+    async def test_trv_updates_during_lockout_and_periodic_retry(self):
+        for furnace, signal, service in [("off", "0.2", "turn_on"), ("on", "0.05", "turn_off")]:
+            with self.subTest(furnace=furnace):
+                controller = self.make_controller(FakeHass(signal, furnace, elapsed=590))
+                await controller.async_evaluate()
+                self.assertEqual(controller.status, "waiting")
+                self.assertEqual([call[0] for call in controller.hass.calls], ["number"])
+                controller.hass.values["switch.furnace"].last_changed -= timedelta(seconds=10)
+                await controller.async_evaluate()
+                self.assertEqual(controller.hass.calls[-1][:2], ("switch", service))
+
+    async def test_latest_signal_cancels_pending_transition_and_manual_change_locks_out(self):
+        controller = self.make_controller(FakeHass(elapsed=590))
+        await controller.async_evaluate()
+        controller.hass.values["sensor.demand"] = state("0.05")
+        controller.hass.values["switch.furnace"].last_changed -= timedelta(seconds=10)
+        await controller.async_evaluate()
+        self.assertTrue(all(call[0] == "number" for call in controller.hass.calls))
+        controller.hass.values["sensor.demand"] = state("0.2")
+        controller.hass.values["switch.furnace"] = state("off", elapsed=0)
+        await controller.async_evaluate()
+        self.assertEqual(controller.status, "waiting")
+
+    async def test_invalid_demand_logs_once_and_recovers_without_fallback(self):
+        controller = self.make_controller(FakeHass(signal="unavailable"))
+        with self.assertLogs(controller_module._LOGGER, level="ERROR") as logs:
+            await controller.async_evaluate()
+            await controller.async_evaluate()
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(controller.hass.calls, [])
+        self.assertEqual(controller.status, "error")
+        controller.hass.values["sensor.demand"] = state("0.2")
+        with self.assertLogs(controller_module._LOGGER, level="INFO"):
+            await controller.async_evaluate()
+        self.assertIsNone(controller.error)
+        self.assertEqual(controller.status, "ready")
+
+    async def test_service_failure_is_visible_and_retried(self):
+        controller = self.make_controller()
+        controller.hass.failure = "valve service failed"
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await controller.async_evaluate()
+        self.assertEqual(controller.status, "error")
+        self.assertEqual(controller.error, "valve service failed")
+        self.assertEqual(len(controller.hass.calls), 1)
+        controller.hass.failure = None
+        await controller.async_evaluate()
+        self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_rapid_demand_updates_coalesce_and_never_switch_on_stale_demand(self):
+        controller = self.make_controller()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            entered.set()
+            await release.wait()
+
+        controller.hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await entered.wait()
+        for _ in range(50):
+            controller.hass.values["sensor.demand"] = state("0.05")
+            controller._async_state_changed(SimpleNamespace(data={
+                "old_state": state("0.2"), "new_state": state("0.05")
+            }))
+        self.assertEqual(controller.hass.created_tasks, 1)
+        release.set()
+        await controller._evaluation_task
+        self.assertEqual(
+            [call[2]["value"] for call in controller.hass.calls if call[0] == "number"],
+            [20, 5],
+        )
+        self.assertTrue(all(call[0] != "switch" for call in controller.hass.calls))
+
+    async def test_disabling_during_valve_call_prevents_furnace_command(self):
+        controller = self.make_controller()
+
+        async def disable_control():
+            await controller.async_set_option(const.CONF_ENABLED, False)
+
+        controller.hass.valve_hook = disable_control
+        controller._schedule_evaluation()
+        await controller._evaluation_task
+        self.assertEqual(controller.status, "disabled")
+        self.assertEqual(len(controller.hass.calls), 1)
+        self.assertFalse(controller.entry.options[const.CONF_ENABLED])
+
+    async def test_preset_controls_and_sensors_persist_across_restart_and_rename(self):
+        controller = self.make_controller(enabled=False)
+        preset_select = select_module.PresetSelect(controller, "select", "Preset")
+        target = sensor_module.TargetTemperatureSensor(controller, "target", "Target temperature")
+        active = sensor_module.ActivePresetSensor(controller, "active", "Active preset")
+        temperature = number_module.PresetTemperature(controller, "preset_4")
+        await preset_select.async_select_option("Sleep")
+        await temperature.async_set_native_value(20.2)
+        await controller.async_set_option("preset_4_name", "Night")
+        self.assertEqual(preset_select.current_option, "Night")
+        self.assertEqual(active.native_value, "Night")
+        self.assertEqual(target.native_value, 20.2)
+        self.assertEqual(temperature.name, "Night temperature")
+        restored = controller_module.ThermostatController(
+            controller.hass, controller.entry,
+            models.Settings.from_mapping({**controller.entry.data, **controller.entry.options}),
+        )
+        self.assertEqual(restored.settings.active.name, "Night")
+        self.assertEqual(restored.settings.active.temperature, 20.2)
+        self.assertEqual(controller.hass.calls, [])
+        with self.assertRaises(SimulatedHomeAssistantError):
+            await preset_select.async_select_option("Missing")
+        with self.assertRaises(SimulatedHomeAssistantError):
+            await temperature.async_set_native_value(float("nan"))
+
+    async def test_unload_cancels_owned_work_and_removes_subscriptions(self):
+        controller = self.make_controller()
+        entered = asyncio.Event()
+
+        async def hold_valve():
+            entered.set()
+            await asyncio.Event().wait()
+
+        controller.hass.valve_hook = hold_valve
+        controller.async_start()
+        await entered.wait()
+        await controller.async_stop()
+        self.assertTrue(all(not subscription.active for subscription in controller.hass.subscriptions))
+        self.assertTrue(controller._evaluation_task.cancelled())
+        count = len(controller.hass.calls)
+        await controller.async_evaluate()
+        self.assertEqual(len(controller.hass.calls), count)
+
+
+if __name__ == "__main__":
+    unittest.main()

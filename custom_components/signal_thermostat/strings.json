@@ -1,0 +1,82 @@
+{
+  "title": "Signal Thermostat",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Signal Thermostat",
+        "description": "Configure four presets and demand-driven TRV/furnace control. Presets do not calculate demand or gate heating. Hardware control is disabled by default. Disable any other controller of this furnace before enabling it.",
+        "data": {
+          "name": "Name",
+          "signal_entity": "Demand signal",
+          "trv_entity": "TRV valve-opening number",
+          "furnace_entity": "Furnace switch",
+          "scale_signal": "Multiply demand by 100 (0-1 to percent)",
+          "threshold": "Furnace threshold",
+          "minimum_on_minutes": "Minimum furnace on time",
+          "minimum_off_minutes": "Minimum furnace off time",
+          "preset_1_name": "Preset 1 name",
+          "preset_1_temperature": "Preset 1 temperature",
+          "preset_2_name": "Preset 2 name",
+          "preset_2_temperature": "Preset 2 temperature",
+          "preset_3_name": "Preset 3 name",
+          "preset_3_temperature": "Preset 3 temperature",
+          "preset_4_name": "Preset 4 name",
+          "preset_4_temperature": "Preset 4 temperature",
+          "active_preset": "Initial active preset",
+          "enabled": "Enable hardware control (will operate TRV and furnace)"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a nonempty name of at most 64 characters.",
+      "duplicate_names": "The four preset names must be unique.",
+      "invalid_number": "Enter a finite number within the allowed range.",
+      "invalid_entity": "Choose an entity of the required domain.",
+      "entity_not_found": "The selected entity does not exist.",
+      "invalid_trv_range": "The TRV number must support the complete 0-100 range.",
+      "entity_in_use": "Another Signal Thermostat already controls this entity.",
+      "invalid_boolean": "Choose an on/off value.",
+      "invalid_preset": "Choose one of the four presets.",
+      "invalid_unit": "Only Celsius and Fahrenheit are supported."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Signal Thermostat settings",
+        "description": "Changes apply immediately. Disabling hardware control leaves physical outputs unchanged. Preset names and temperatures can be changed here; active preset and temperatures are also exposed as controls on the device page.",
+        "data": {
+          "signal_entity": "Demand signal",
+          "trv_entity": "TRV valve-opening number",
+          "furnace_entity": "Furnace switch",
+          "scale_signal": "Multiply demand by 100 (0-1 to percent)",
+          "threshold": "Furnace threshold",
+          "minimum_on_minutes": "Minimum furnace on time",
+          "minimum_off_minutes": "Minimum furnace off time",
+          "preset_1_name": "Preset 1 name",
+          "preset_1_temperature": "Preset 1 temperature",
+          "preset_2_name": "Preset 2 name",
+          "preset_2_temperature": "Preset 2 temperature",
+          "preset_3_name": "Preset 3 name",
+          "preset_3_temperature": "Preset 3 temperature",
+          "preset_4_name": "Preset 4 name",
+          "preset_4_temperature": "Preset 4 temperature",
+          "active_preset": "Active preset",
+          "enabled": "Enable hardware control (will operate TRV and furnace)"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a nonempty name of at most 64 characters.",
+      "duplicate_names": "The four preset names must be unique.",
+      "invalid_number": "Enter a finite number within the allowed range.",
+      "invalid_entity": "Choose an entity of the required domain.",
+      "entity_not_found": "The selected entity does not exist.",
+      "invalid_trv_range": "The TRV number must support the complete 0-100 range.",
+      "entity_in_use": "Another Signal Thermostat already controls this entity.",
+      "invalid_boolean": "Choose an on/off value.",
+      "invalid_preset": "Choose one of the four presets.",
+      "invalid_unit": "Only Celsius and Fahrenheit are supported."
+    }
+  }
+}

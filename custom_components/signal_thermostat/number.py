@@ -1,0 +1,54 @@
+"""Editable temperatures for the four presets."""
+
+from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import DOMAIN, PRESET_IDS
+from .controller import ThermostatController
+from .entity import ThermostatEntity
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    controller = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([PresetTemperature(controller, preset_id) for preset_id in PRESET_IDS])
+
+
+class PresetTemperature(ThermostatEntity, NumberEntity):
+    _attr_native_step = 0.1
+    _attr_mode = NumberMode.BOX
+    _attr_icon = "mdi:thermometer"
+
+    def __init__(self, controller: ThermostatController, preset_id: str) -> None:
+        super().__init__(controller, f"{preset_id}_temperature", f"{preset_id} temperature")
+        self.preset_id = preset_id
+
+    @property
+    def name(self) -> str:
+        preset = next(preset for preset in self.controller.settings.presets if preset.id == self.preset_id)
+        return f"{preset.name} temperature"
+
+    @property
+    def native_value(self) -> float:
+        return next(
+            preset.temperature for preset in self.controller.settings.presets
+            if preset.id == self.preset_id
+        )
+
+    @property
+    def native_unit_of_measurement(self) -> str:
+        return self.controller.settings.unit
+
+    @property
+    def native_min_value(self) -> float:
+        return 5 if self.controller.settings.unit == "\u00b0C" else 41
+
+    @property
+    def native_max_value(self) -> float:
+        return 35 if self.controller.settings.unit == "\u00b0C" else 95
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.controller.async_set_option(f"{self.preset_id}_temperature", value)
