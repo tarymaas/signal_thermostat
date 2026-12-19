@@ -10,8 +10,8 @@ scaling, threshold, and minimum furnace on/off times. Requires Home Assistant
 1. Keep this directory under `custom_components/signal_thermostat`.
 2. Restart Home Assistant to discover the integration. If it is not listed,
    refresh the browser.
-3. Open **Settings > Devices & services > Helpers > Create helper** and select
-   **Signal Thermostat**, or start its setup from **Add integration**.
+3. Open **Settings > Devices & services > Integrations > Add integration** and
+   select **Signal Thermostat**. Add another instance for another controller.
 4. Select real entities. The demand entity must provide 0-1 with scaling enabled,
    or 0-100 without scaling. The TRV must be a `number` supporting all of 0-100.
 5. Review the presets: Home 21.8, Eco 18, Away 21, Sleep 21 by default in Celsius
@@ -37,6 +37,20 @@ One device exposes:
 - **Hardware control** (`switch`): explicitly enable/disable physical control.
 - **Control status** (`sensor`, diagnostic): `disabled`, `waiting`, `ready`, or
   `error`, with error details and the last computed demand percentage.
+- **Input demand** (`sensor`, diagnostic): the raw numeric demand signal before
+  optional scaling.
+- **Calculated valve demand** (`sensor`, diagnostic): the demand after scaling,
+  as a percentage.
+- **Desired furnace state** (`sensor`, diagnostic): `on` when calculated demand
+  is above the threshold, otherwise `off`.
+- **Observed valve opening** and **Observed furnace state** (`sensor`,
+  diagnostic): the current states reported by the selected hardware entities.
+
+These diagnostics remain available while hardware control is disabled. Invalid
+or unavailable inputs produce an unknown diagnostic value rather than a
+substitute demand. Calculated outputs describe intent, not confirmed hardware
+actions: the observed states can differ during lockouts, while control is
+disabled, or if an action fails.
 
 Entity IDs are assigned by Home Assistant; find the actual IDs on the device
 page. `select.select_option` and `number.set_value` allow external automation

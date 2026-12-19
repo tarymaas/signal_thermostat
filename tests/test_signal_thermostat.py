@@ -67,7 +67,7 @@ class FakeFlow:
 framework = {
     "homeassistant": module("homeassistant"),
     "homeassistant.const": module(
-        "homeassistant.const", EVENT_HOMEASSISTANT_STARTED="started"
+        "homeassistant.const", EVENT_HOMEASSISTANT_STARTED="started", PERCENTAGE="%"
     ),
     "homeassistant.core": module(
         "homeassistant.core", callback=lambda function: function, HomeAssistant=object
@@ -340,6 +340,112 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         controller.hass.failure = None
         await controller.async_evaluate()
         self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_diagnostics_show_live_input_commands_and_observations_when_disabled(self):
+        controller = self.make_controller(enabled=False)
+        input_sensor = sensor_module.InputDemandSensor(controller, "input", "Input")
+        valve = sensor_module.CalculatedValveSensor(controller, "calculated", "Calculated")
+        desired = sensor_module.DesiredFurnaceSensor(controller, "desired", "Desired")
+        observed_valve = sensor_module.ObservedValveSensor(controller, "valve", "Valve")
+        observed_furnace = sensor_module.ObservedFurnaceSensor(controller, "furnace", "Furnace")
+
+        await controller.async_evaluate()
+        self.assertEqual(input_sensor.native_value, 0.2)
+        self.assertEqual(valve.native_value, 20)
+        self.assertEqual(desired.native_value, "on")
+        self.assertEqual(observed_valve.native_value, 0)
+        self.assertEqual(observed_furnace.native_value, "off")
+        self.assertEqual(controller.hass.calls, [])
+
+        controller.hass.values["sensor.demand"] = state("0.1")
+        controller.hass.values["number.valve"] = state("15", min=0, max=100)
+        controller.hass.values["switch.furnace"] = state("on")
+        self.assertEqual(valve.native_value, 10)
+        self.assertEqual(desired.native_value, "off")
+        self.assertEqual(observed_valve.native_value, 15)
+        self.assertEqual(observed_furnace.native_value, "on")
+
+        controller.settings = models.Settings.from_mapping(
+            settings_data(enabled=False, scale_signal=False)
+        )
+        controller.hass.values["sensor.demand"] = state("25")
+        self.assertEqual(input_sensor.native_value, 25)
+        self.assertEqual(valve.native_value, 25)
+        self.assertEqual(desired.native_value, "on")
+
+    async def test_diagnostics_do_not_report_stale_or_assumed_values(self):
+        controller = self.make_controller(FakeHass(elapsed=0))
+        valve = sensor_module.CalculatedValveSensor(controller, "calculated", "Calculated")
+        desired = sensor_module.DesiredFurnaceSensor(controller, "desired", "Desired")
+        observed = sensor_module.ObservedFurnaceSensor(controller, "furnace", "Furnace")
+        await controller.async_evaluate()
+        self.assertEqual(controller.status, "waiting")
+        self.assertEqual(desired.native_value, "on")
+        self.assertEqual(observed.native_value, "off")
+
+        input_sensor = sensor_module.InputDemandSensor(controller, "input", "Input")
+        observed_valve = sensor_module.ObservedValveSensor(controller, "valve", "Valve")
+        for value in ("unavailable", "unknown", "nan"):
+            controller.hass.values["sensor.demand"] = state(value)
+            self.assertIsNone(input_sensor.native_value)
+            self.assertIsNone(valve.native_value)
+            self.assertIsNone(desired.native_value)
+        controller.hass.values["sensor.demand"] = state("1.1")
+        self.assertEqual(input_sensor.native_value, 1.1)
+        self.assertIsNone(valve.native_value)
+        self.assertIsNone(desired.native_value)
+        controller.hass.values["sensor.demand"] = state("0.5")
+        self.assertEqual(valve.native_value, 50)
+        controller.hass.values["number.valve"] = state("unavailable")
+        controller.hass.values["switch.furnace"] = state("unavailable")
+        self.assertIsNone(observed_valve.native_value)
+        self.assertIsNone(observed.native_value)
+        del controller.hass.values["sensor.demand"]
+        self.assertIsNone(input_sensor.native_value)
+        self.assertIsNone(valve.native_value)
+
+    async def test_diagnostics_refresh_without_control_and_do_not_assume_failed_actions(self):
+        controller = self.make_controller(enabled=False)
+        input_sensor = sensor_module.InputDemandSensor(controller, "input", "Input")
+        controller.hass.values["sensor.demand"] = state("0.3")
+        controller._async_state_changed(SimpleNamespace(data={
+            "old_state": state("0.2"), "new_state": state("0.3")
+        }))
+        await controller._evaluation_task
+        self.assertEqual(input_sensor.native_value, 0.3)
+        self.assertGreater(controller.hass.notifications, 0)
+        self.assertEqual(controller.hass.calls, [])
+
+        failing = self.make_controller()
+        failing.hass.failure = "valve service failed"
+        desired = sensor_module.CalculatedValveSensor(failing, "calculated", "Calculated")
+        observed = sensor_module.ObservedValveSensor(failing, "observed", "Observed")
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await failing.async_evaluate()
+        self.assertEqual(desired.native_value, 20)
+        self.assertEqual(observed.native_value, 0)
+        self.assertEqual(failing.status, "error")
+
+    async def test_diagnostic_entities_are_registered_per_entry(self):
+        hass = FakeHass()
+        first = self.make_controller(hass, enabled=False)
+        second_entry = SimpleNamespace(entry_id="second", data=settings_data(enabled=False), options={})
+        second = controller_module.ThermostatController(
+            hass, second_entry, models.Settings.from_mapping(second_entry.data)
+        )
+        hass.data = {const.DOMAIN: {"test": first, "second": second}}
+        entities = []
+        await sensor_module.async_setup_entry(hass, first.entry, entities.extend)
+        first_ids = {entity._attr_unique_id for entity in entities}
+        diagnostics = [entity for entity in entities if isinstance(entity, sensor_module.DiagnosticSensor)]
+        self.assertEqual(len(diagnostics), 5)
+        self.assertTrue(all(entity._attr_entity_category == "diagnostic" for entity in diagnostics))
+        self.assertEqual(len(first_ids), len(entities))
+        other_entities = []
+        await sensor_module.async_setup_entry(hass, second_entry, other_entities.extend)
+        self.assertTrue(first_ids.isdisjoint(entity._attr_unique_id for entity in other_entities))
+        self.assertIn("test_control_status", first_ids)
+        self.assertIn("test_target_temperature", first_ids)
 
     async def test_rapid_demand_updates_coalesce_and_never_switch_on_stale_demand(self):
         controller = self.make_controller()

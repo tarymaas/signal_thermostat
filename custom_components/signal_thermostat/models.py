@@ -153,13 +153,19 @@ class ControlPlan:
     furnace_on: bool | None
 
 
+def demand_percentage(signal: object, scale: bool) -> float:
+    """Convert a valid demand signal to a percentage."""
+    demand = finite_number(signal, "Demand signal") * (100 if scale else 1)
+    if not 0 <= demand <= 100:
+        raise ControlError("Demand signal is outside the configured 0-1 or 0-100 range")
+    return demand
+
+
 def control_plan(
     settings: Settings, signal: object, furnace_state: str, elapsed_seconds: float
 ) -> ControlPlan:
     """Use strict demand threshold and inclusive minimum-time boundaries."""
-    demand = finite_number(signal, "Demand signal") * (100 if settings.scale else 1)
-    if not 0 <= demand <= 100:
-        raise ControlError("Demand signal is outside the configured 0-1 or 0-100 range")
+    demand = demand_percentage(signal, settings.scale)
     if furnace_state not in ("on", "off"):
         raise ControlError("Furnace switch is unavailable")
     desired_on = demand > settings.threshold
