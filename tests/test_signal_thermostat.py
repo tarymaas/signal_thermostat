@@ -244,6 +244,9 @@ class ModelTests(unittest.TestCase):
             {"preset_1_temperature": float("nan")}, {"minimum_on_minutes": -1},
             {"enabled": "false"}, {"active_preset": "missing"},
             {"trv_entity": "climate.valve"}, {"signal_entity": "sensor.invalid/id"},
+            {"average_samples": 0}, {"average_samples": 101},
+            {"average_samples": 1.5}, {"average_samples": True},
+            {"reduce_valve_actuation": "false"},
         ]:
             with self.subTest(overrides=overrides), self.assertRaises(models.SettingsError):
                 models.Settings.from_mapping(settings_data(**overrides))
@@ -266,6 +269,11 @@ class ModelTests(unittest.TestCase):
             flow_module._validate(hass, settings_data(), entry_id="other")
         self.assertEqual(error.exception.code, "entity_not_found")
 
+    def test_existing_entries_default_to_unfiltered_unrestricted_control(self):
+        settings = models.Settings.from_mapping(settings_data())
+        self.assertEqual(settings.average_samples, 1)
+        self.assertFalse(settings.reduce_valve_actuation)
+
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
     def make_controller(self, hass=None, **overrides):
@@ -276,6 +284,31 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         )
         controller._stopped = False
         return controller
+
+    async def test_existing_entry_options_form_includes_new_defaults(self):
+        flow = flow_module.SignalThermostatOptionsFlow()
+        flow.config_entry = SimpleNamespace(data=settings_data(), options={})
+        flow.async_show_form = lambda **kwargs: kwargs
+        selectors = SimpleNamespace(
+            TextSelector=lambda: "text",
+            EntitySelector=lambda config: config,
+            BooleanSelector=lambda: "boolean",
+            NumberSelector=lambda config: config,
+            SelectSelector=lambda config: config,
+        )
+        schema = SimpleNamespace(
+            Required=lambda key, default=None: (key, default),
+            Schema=lambda fields: fields,
+        )
+        with patch.object(flow_module, "selector", selectors), patch.object(
+            flow_module, "probatio", schema
+        ):
+            result = await flow.async_step_init()
+        fields = result["data_schema"]
+        self.assertIn(("average_samples", 1), fields)
+        self.assertIn(("reduce_valve_actuation", False), fields)
+        self.assertEqual(fields[("average_samples", 1)]["min"], 1)
+        self.assertEqual(fields[("average_samples", 1)]["max"], 100)
 
     async def test_disabled_controller_and_startup_do_not_touch_hardware(self):
         controller = self.make_controller(enabled=False)
@@ -443,6 +476,129 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(controller.hass.notifications, previous_notifications)
                 await controller._evaluation_task
                 self.assertEqual(controller.hass.calls, [])
+
+    async def test_moving_average_tracks_changes_and_resets_on_invalid_input(self):
+        controller = self.make_controller(
+            FakeHass(signal="0.1"), enabled=False, average_samples=3
+        )
+        valve = sensor_module.CalculatedValveSensor(controller, "calculated", "Calculated")
+        desired = sensor_module.DesiredFurnaceSensor(controller, "desired", "Desired")
+
+        async def change_signal(value):
+            old = controller.hass.values["sensor.demand"]
+            new = state(value)
+            controller.hass.values["sensor.demand"] = new
+            controller._async_state_changed(SimpleNamespace(data={
+                "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+            }))
+            await controller._evaluation_task
+
+        self.assertEqual(valve.native_value, 10)
+        self.assertEqual(desired.native_value, "off")
+        await change_signal("0.3")
+        self.assertEqual(valve.native_value, 20)
+        self.assertEqual(desired.native_value, "on")
+        await change_signal("0.5")
+        self.assertEqual(valve.native_value, 30)
+        await controller.async_evaluate()
+        await controller.async_evaluate()
+        self.assertEqual(valve.native_value, 30)
+        await change_signal("0.7")
+        self.assertEqual(valve.native_value, 50)
+        await change_signal("unavailable")
+        self.assertIsNone(valve.native_value)
+        self.assertIsNone(desired.native_value)
+        await change_signal("0.2")
+        self.assertEqual(valve.native_value, 20)
+        self.assertEqual(controller.hass.calls, [])
+
+        controller.async_apply_settings(models.Settings.from_mapping(
+            settings_data(enabled=False, average_samples=2, scale_signal=False)
+        ))
+        await controller._evaluation_task
+        self.assertEqual(valve.native_value, 0.2)
+
+    async def test_filtered_demand_drives_valve_and_furnace(self):
+        controller = self.make_controller(
+            FakeHass(signal="0"), average_samples=2,
+            minimum_on_minutes=0, minimum_off_minutes=0,
+        )
+        await controller.async_evaluate()
+        old = controller.hass.values["sensor.demand"]
+        new = state("0.4")
+        controller.hass.values["sensor.demand"] = new
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+        }))
+        await controller._evaluation_task
+        self.assertEqual(controller.demand_percent, 20)
+        self.assertEqual(controller.hass.calls[-2][2]["value"], 20)
+        self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_reduce_actuation_skips_valve_at_or_below_threshold(self):
+        controller = self.make_controller(
+            FakeHass(signal="0.1", furnace="on"),
+            reduce_valve_actuation=True, minimum_on_minutes=0, minimum_off_minutes=0,
+        )
+        controller.hass.values["number.valve"] = state(40, min=0, max=100)
+        await controller.async_evaluate()
+        self.assertEqual([call[:2] for call in controller.hass.calls], [("switch", "turn_off")])
+        controller.hass.values["sensor.demand"] = state("0.2")
+        await controller.async_evaluate()
+        self.assertEqual([call[:2] for call in controller.hass.calls[-2:]], [
+            ("number", "set_value"), ("switch", "turn_on"),
+        ])
+        self.assertEqual(controller.hass.calls[-2][2]["value"], 20)
+
+        controller.hass.values["sensor.demand"] = state("0.05")
+        await controller.async_evaluate()
+        self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_off"))
+        self.assertEqual(len([call for call in controller.hass.calls if call[0] == "number"]), 1)
+
+    async def test_reduce_actuation_uses_demand_even_during_furnace_lockout(self):
+        controller = self.make_controller(
+            FakeHass(signal="0.2", elapsed=0), reduce_valve_actuation=True
+        )
+        await controller.async_evaluate()
+        self.assertEqual([call[:2] for call in controller.hass.calls], [("number", "set_value")])
+        self.assertEqual(controller.status, "waiting")
+
+        locked_on = self.make_controller(
+            FakeHass(signal="0.05", furnace="on", elapsed=0),
+            reduce_valve_actuation=True,
+        )
+        locked_on.hass.values["number.valve"] = state(40, min=0, max=100)
+        await locked_on.async_evaluate()
+        self.assertEqual(locked_on.hass.calls, [])
+        self.assertEqual(locked_on.status, "waiting")
+
+    async def test_filter_change_during_valve_call_does_not_use_stale_demand(self):
+        controller = self.make_controller(
+            FakeHass(signal="0.2"), average_samples=3, minimum_off_minutes=0
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_first_valve():
+            controller.hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        controller.hass.valve_hook = hold_first_valve
+        controller._schedule_evaluation()
+        await entered.wait()
+        for value in ("0.05", "0.2"):
+            old = controller.hass.values["sensor.demand"]
+            new = state(value)
+            controller.hass.values["sensor.demand"] = new
+            controller._async_state_changed(SimpleNamespace(data={
+                "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+            }))
+        release.set()
+        await controller._evaluation_task
+        self.assertEqual([call[:2] for call in controller.hass.calls], [
+            ("number", "set_value"), ("number", "set_value"), ("switch", "turn_on"),
+        ])
+        self.assertEqual(controller.hass.calls[1][2]["value"], 15)
 
     async def test_diagnostic_entities_are_registered_per_entry(self):
         hass = FakeHass()

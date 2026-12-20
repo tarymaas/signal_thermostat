@@ -39,8 +39,8 @@ One device exposes:
   `error`, with error details and the last computed demand percentage.
 - **Input demand** (`sensor`, diagnostic): the raw numeric demand signal before
   optional scaling.
-- **Calculated valve demand** (`sensor`, diagnostic): the demand after scaling,
-  as a percentage.
+- **Calculated valve demand** (`sensor`, diagnostic): the demand after scaling
+  and the moving average, as a percentage.
 - **Valve position threshold** (`sensor`, diagnostic): the configured furnace
   threshold as a percentage of calculated valve demand.
 - **Desired furnace state** (`sensor`, diagnostic): `on` when calculated demand
@@ -69,8 +69,19 @@ gate heating, or override the external signal.
 
 - Scaling defaults on; threshold defaults to 10%. The furnace is on strictly
   above the threshold and off at or below it.
+- **Moving average sample count** defaults to 1 (no filtering), and accepts
+  1-100 samples. It averages the current and most recent valid demand state
+  changes after scaling. The average uses available samples while filling; the
+  periodic retry and other entity changes do not add samples. Invalid demand
+  clears the history; changing the input, scaling, or sample count, or
+  restarting the integration, starts a new history. Filtering can delay both
+  furnace and valve response to changes.
+- **Reduce valve actuation** defaults off. When enabled, valve commands are
+  skipped at or below the threshold, leaving the last valve position unchanged;
+  commands above the threshold remain independent of furnace lockouts. This
+  option does not force the valve closed when heating stops.
 - Minimum on and off times both default to 10 minutes and apply only to the
-  furnace. TRV demand is updated independently.
+  furnace. TRV demand is otherwise updated independently.
 - State changes trigger immediate evaluation. A 10-second check retries blocked
   transitions using current demand, even without another signal change.
 - Timing uses the furnace switch's `last_changed`, including manual changes.

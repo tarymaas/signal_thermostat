@@ -11,10 +11,12 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
     CONF_ACTIVE,
+    CONF_AVERAGE_SAMPLES,
     CONF_ENABLED,
     CONF_FURNACE,
     CONF_MIN_OFF,
     CONF_MIN_ON,
+    CONF_REDUCE_VALVE_ACTUATION,
     CONF_SCALE,
     CONF_SIGNAL,
     CONF_THRESHOLD,
@@ -32,6 +34,8 @@ def _defaults(unit: str) -> dict[str, Any]:
         "name": "Signal thermostat",
         CONF_SCALE: True,
         CONF_THRESHOLD: 10,
+        CONF_AVERAGE_SAMPLES: 1,
+        CONF_REDUCE_VALVE_ACTUATION: False,
         CONF_MIN_ON: 10,
         CONF_MIN_OFF: 10,
         CONF_ENABLED: False,
@@ -69,6 +73,10 @@ def _schema(values: dict[str, Any], unit: str, *, include_name: bool) -> probati
         CONF_THRESHOLD,
         selector.NumberSelector({"min": 0, "max": 100, "step": 1, "mode": "box", "unit_of_measurement": "%"}),
     )
+    field(CONF_AVERAGE_SAMPLES, selector.NumberSelector(
+        {"min": 1, "max": 100, "step": 1, "mode": "box"}
+    ))
+    field(CONF_REDUCE_VALVE_ACTUATION, selector.BooleanSelector())
     for key in (CONF_MIN_ON, CONF_MIN_OFF):
         field(key, selector.NumberSelector(
             {"min": 0, "max": 1440, "step": 1, "mode": "box", "unit_of_measurement": "min"}
@@ -150,6 +158,7 @@ class SignalThermostatConfigFlow(ConfigFlow, domain=DOMAIN):
 class SignalThermostatOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         values = {**self.config_entry.data, **self.config_entry.options}
+        values = {**_defaults(values[CONF_UNIT]), **values}
         errors = {}
         if user_input is not None:
             values.update(user_input)

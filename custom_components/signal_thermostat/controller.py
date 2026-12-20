@@ -1,6 +1,7 @@
 """Demand-driven hardware control and shared entity state."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import logging
@@ -16,7 +17,10 @@ from homeassistant.helpers.event import (
 )
 
 from .const import DOMAIN
-from .models import ControlError, Settings, SettingsError, control_plan, finite_number
+from .models import (
+    ControlError, Settings, SettingsError, control_plan_for_demand, demand_percentage,
+    finite_number,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -42,10 +46,15 @@ class ThermostatController:
         self._unsubscribers: list[Callable[[], None]] = []
         self._state_unsubscribe: Callable[[], None] | None = None
         self._stopped = True
+        self._demand_samples: deque[float] = deque(maxlen=settings.average_samples)
+        self._sampled_signal: str | None = None
+        self._sample_revision = 0
+        self._reset_demand_samples()
 
     def async_start(self) -> None:
         self._stopped = False
         self._subscribe_states()
+        self._reset_demand_samples()
         self._unsubscribers.append(
             async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=10))
         )
@@ -69,7 +78,41 @@ class ThermostatController:
     def _async_state_changed(self, event: "Event") -> None:
         old, new = event.data.get("old_state"), event.data.get("new_state")
         if old is None or new is None or old.state != new.state:
+            if event.data.get("entity_id") == self.settings.signal:
+                self._record_demand(new.state if new is not None else None)
             self._schedule_evaluation()
+
+    def _record_demand(self, signal: str | None) -> None:
+        self._sample_revision += 1
+        self._sampled_signal = signal
+        try:
+            demand = demand_percentage(signal, self.settings.scale)
+        except ControlError:
+            self._demand_samples.clear()
+        else:
+            self._demand_samples.append(demand)
+
+    def _reset_demand_samples(self) -> None:
+        self._demand_samples = deque(maxlen=self.settings.average_samples)
+        signal = self.hass.states.get(self.settings.signal)
+        self._record_demand(signal.state if signal is not None else None)
+
+    def _current_demand(self) -> float:
+        signal = self.hass.states.get(self.settings.signal)
+        raw = signal.state if signal is not None else None
+        demand = demand_percentage(raw, self.settings.scale)
+        if self.settings.average_samples == 1:
+            return demand
+        if raw != self._sampled_signal or not self._demand_samples:
+            raise ControlError("Demand signal is awaiting a filter update")
+        return sum(self._demand_samples) / len(self._demand_samples)
+
+    @property
+    def filtered_demand(self) -> float | None:
+        try:
+            return self._current_demand()
+        except ControlError:
+            return None
 
     @callback
     def _async_tick(self, _event: Any) -> None:
@@ -92,12 +135,17 @@ class ThermostatController:
     def async_apply_settings(self, settings: Settings) -> None:
         old = self.settings
         self.settings = settings
+        if (old.signal, old.scale, old.average_samples) != (
+            settings.signal, settings.scale, settings.average_samples
+        ):
+            self._reset_demand_samples()
         if (old.signal, old.trv, old.furnace) != (settings.signal, settings.trv, settings.furnace):
             if not self._stopped:
                 self._subscribe_states()
         async_dispatcher_send(self.hass, self.update_signal)
         if any(getattr(old, field) != getattr(settings, field) for field in (
-            "signal", "trv", "furnace", "scale", "threshold",
+            "signal", "trv", "furnace", "scale", "threshold", "average_samples",
+            "reduce_valve_actuation",
             "minimum_on_minutes", "minimum_off_minutes", "enabled",
         )):
             self._schedule_evaluation()
@@ -134,14 +182,19 @@ class ThermostatController:
                 if signal is None or trv is None or furnace is None:
                     raise ControlError("A configured control entity is missing")
                 elapsed = (datetime.now(timezone.utc) - furnace.last_changed).total_seconds()
-                plan = control_plan(settings, signal.state, furnace.state, elapsed)
+                demand = self._current_demand()
+                revision = self._sample_revision
+                plan = control_plan_for_demand(settings, demand, furnace.state, elapsed)
                 trv_value = finite_number(trv.state, "TRV valve opening")
                 trv_min = finite_number(trv.attributes.get("min"), "TRV minimum")
                 trv_max = finite_number(trv.attributes.get("max"), "TRV maximum")
                 if not trv_min <= plan.demand_percent <= trv_max:
                     raise ControlError("Demand is outside the TRV's supported range")
                 self.demand_percent = plan.demand_percent
-                if trv_value != plan.demand_percent:
+                if (
+                    trv_value != plan.demand_percent
+                    and (not settings.reduce_valve_actuation or demand > settings.threshold)
+                ):
                     await self.hass.services.async_call(
                         "number", "set_value",
                         {"entity_id": settings.trv, "value": plan.demand_percent},
@@ -152,6 +205,7 @@ class ThermostatController:
                 if (
                     self._stopped or self.settings != settings
                     or latest_signal is None or latest_signal.state != signal.state
+                    or self._sample_revision != revision
                 ):
                     self._clear_error()
                     self.status = "waiting"
@@ -160,7 +214,7 @@ class ThermostatController:
                 if furnace is None:
                     raise ControlError("Furnace switch is missing")
                 elapsed = (datetime.now(timezone.utc) - furnace.last_changed).total_seconds()
-                plan = control_plan(settings, signal.state, furnace.state, elapsed)
+                plan = control_plan_for_demand(settings, demand, furnace.state, elapsed)
                 if plan.furnace_on is not None:
                     await self.hass.services.async_call(
                         "switch", "turn_on" if plan.furnace_on else "turn_off",

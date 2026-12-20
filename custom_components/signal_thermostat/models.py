@@ -8,10 +8,12 @@ from typing import Any
 
 from .const import (
     CONF_ACTIVE,
+    CONF_AVERAGE_SAMPLES,
     CONF_ENABLED,
     CONF_FURNACE,
     CONF_MIN_OFF,
     CONF_MIN_ON,
+    CONF_REDUCE_VALVE_ACTUATION,
     CONF_SCALE,
     CONF_SIGNAL,
     CONF_THRESHOLD,
@@ -89,6 +91,8 @@ class Settings:
     active_preset: str
     unit: str
     presets: tuple[Preset, ...]
+    average_samples: int
+    reduce_valve_actuation: bool
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "Settings":
@@ -109,6 +113,15 @@ class Settings:
         for key in (CONF_SCALE, CONF_ENABLED):
             if not isinstance(data.get(key), bool):
                 raise SettingsError(key, "invalid_boolean")
+        reduce_actuation = data.get(CONF_REDUCE_VALVE_ACTUATION, False)
+        if not isinstance(reduce_actuation, bool):
+            raise SettingsError(CONF_REDUCE_VALVE_ACTUATION, "invalid_boolean")
+        samples = _number(
+            {CONF_AVERAGE_SAMPLES: data.get(CONF_AVERAGE_SAMPLES, 1)},
+            CONF_AVERAGE_SAMPLES, 1, 100,
+        )
+        if not samples.is_integer():
+            raise SettingsError(CONF_AVERAGE_SAMPLES, "invalid_number")
         unit = data.get(CONF_UNIT)
         if unit not in ("\u00b0C", "\u00b0F"):
             raise SettingsError(CONF_UNIT, "invalid_unit")
@@ -138,6 +151,8 @@ class Settings:
             data[CONF_ACTIVE],
             unit,
             presets,
+            int(samples),
+            reduce_actuation,
         )
 
     @property
@@ -166,6 +181,13 @@ def control_plan(
 ) -> ControlPlan:
     """Use strict demand threshold and inclusive minimum-time boundaries."""
     demand = demand_percentage(signal, settings.scale)
+    return control_plan_for_demand(settings, demand, furnace_state, elapsed_seconds)
+
+
+def control_plan_for_demand(
+    settings: Settings, demand: float, furnace_state: str, elapsed_seconds: float
+) -> ControlPlan:
+    """Plan a transition using an already validated percentage demand."""
     if furnace_state not in ("on", "off"):
         raise ControlError("Furnace switch is unavailable")
     desired_on = demand > settings.threshold

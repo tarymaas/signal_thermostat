@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .entity import ThermostatEntity
-from .models import ControlError, demand_percentage, finite_number
+from .models import ControlError, finite_number
 
 
 async def async_setup_entry(
@@ -77,11 +77,7 @@ class DiagnosticSensor(ThermostatEntity, SensorEntity):
             return None
 
     def _demand(self) -> float | None:
-        settings = self.controller.settings
-        try:
-            return demand_percentage(self._state(settings.signal), settings.scale)
-        except ControlError:
-            return None
+        return self.controller.filtered_demand
 
 
 class InputDemandSensor(DiagnosticSensor):
