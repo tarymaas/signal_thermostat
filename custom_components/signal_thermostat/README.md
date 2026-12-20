@@ -35,6 +35,12 @@ One device exposes:
 - **Target temperature** (`sensor`): selected preset's temperature.
 - Four temperature **number** entities: edit each preset's temperature.
 - **Hardware control** (`switch`): explicitly enable/disable physical control.
+- **Moving average sample count** (`number`, configuration): edit the filter
+  window from 1 (no filtering) to 100 samples.
+- **Reduce valve actuation** (`switch`, configuration): skip valve commands at
+  or below the threshold. Both controls appear under **Configuration** on the
+  device page and edit the same settings as the integration's **Configure**
+  dialog.
 - **Control status** (`sensor`, diagnostic): `disabled`, `waiting`, `ready`, or
   `error`, with error details and the last computed demand percentage.
 - **Input demand** (`sensor`, diagnostic): the raw numeric demand signal before

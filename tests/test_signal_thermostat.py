@@ -88,7 +88,7 @@ framework = {
     ),
     "homeassistant.helpers.entity": module(
         "homeassistant.helpers.entity", Entity=FakeEntity, DeviceInfo=dict,
-        EntityCategory=SimpleNamespace(DIAGNOSTIC="diagnostic"),
+        EntityCategory=SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config"),
     ),
     "homeassistant.helpers.entity_platform": module(
         "homeassistant.helpers.entity_platform", AddEntitiesCallback=object
@@ -309,6 +309,67 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("reduce_valve_actuation", False), fields)
         self.assertEqual(fields[("average_samples", 1)]["min"], 1)
         self.assertEqual(fields[("average_samples", 1)]["max"], 100)
+
+    async def test_configuration_controls_are_registered_per_entry(self):
+        hass = FakeHass()
+        first = self.make_controller(hass, enabled=False)
+        second_entry = SimpleNamespace(
+            entry_id="second", data=settings_data(enabled=False), options={}
+        )
+        second = controller_module.ThermostatController(
+            hass, second_entry, models.Settings.from_mapping(second_entry.data)
+        )
+        hass.data = {const.DOMAIN: {"test": first, "second": second}}
+        ids = []
+        for controller in (first, second):
+            entities = []
+            await number_module.async_setup_entry(hass, controller.entry, entities.extend)
+            await switch_module.async_setup_entry(hass, controller.entry, entities.extend)
+            config = [
+                entity for entity in entities
+                if getattr(entity, "_attr_entity_category", None) == "config"
+            ]
+            self.assertEqual(len(config), 2)
+            self.assertEqual({entity._attr_unique_id for entity in config}, {
+                f"{controller.entry.entry_id}_average_samples",
+                f"{controller.entry.entry_id}_reduce_valve_actuation",
+            })
+            ids.append({entity._attr_unique_id for entity in entities})
+        self.assertTrue(ids[0].isdisjoint(ids[1]))
+
+    async def test_configuration_controls_persist_validate_and_follow_options(self):
+        controller = self.make_controller(enabled=False)
+        samples = number_module.AverageSamplesNumber(
+            controller, const.CONF_AVERAGE_SAMPLES, "Moving average sample count"
+        )
+        reduce = switch_module.ReduceValveActuationSwitch(
+            controller, const.CONF_REDUCE_VALVE_ACTUATION, "Reduce valve actuation"
+        )
+        self.assertEqual(samples.native_value, 1)
+        self.assertFalse(reduce.is_on)
+        await samples.async_set_native_value(3)
+        await reduce.async_turn_on()
+        await controller._evaluation_task
+        self.assertEqual(samples.native_value, 3)
+        self.assertTrue(reduce.is_on)
+        restored = models.Settings.from_mapping({
+            **controller.entry.data, **controller.entry.options
+        })
+        self.assertEqual(restored.average_samples, 3)
+        self.assertTrue(restored.reduce_valve_actuation)
+        for value in (0, 101, 1.5, float("nan")):
+            with self.subTest(value=value), self.assertRaises(SimulatedHomeAssistantError):
+                await samples.async_set_native_value(value)
+        self.assertEqual(samples.native_value, 3)
+        controller.async_apply_settings(models.Settings.from_mapping(
+            settings_data(enabled=False, average_samples=5, reduce_valve_actuation=False)
+        ))
+        self.assertEqual(samples.native_value, 5)
+        self.assertFalse(reduce.is_on)
+        await reduce.async_turn_off()
+        await controller._evaluation_task
+        self.assertFalse(controller.entry.options[const.CONF_REDUCE_VALVE_ACTUATION])
+        self.assertEqual(controller.hass.calls, [])
 
     async def test_disabled_controller_and_startup_do_not_touch_hardware(self):
         controller = self.make_controller(enabled=False)
