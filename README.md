@@ -25,9 +25,9 @@ helpers.
 
 ## Installation
 
-### HACS
+### Marketplace
 
-1. In HACS, add `https://github.com/tarymaas/signal_thermostat` as a custom
+1. In Marketplace, add `https://github.com/tarymaas/signal_thermostat` as a custom
    repository with the **Integration** category.
 2. Download Signal Thermostat.
 3. Restart Home Assistant.
@@ -91,12 +91,16 @@ Settings and control selections persist across Home Assistant restarts.
 
 ### Moving average
 
-The filter averages valid demand state changes after scaling. It starts with
-the current demand and uses available samples until the window is full.
-Periodic retries and changes to the hardware entities do not add samples.
+The filter samples the current valid demand after scaling every 10 seconds. It
+starts with the current demand and uses available samples until the window is
+full. Signal and hardware state changes do not add samples; a valid signal
+returning after an invalid one starts a new window immediately. With a sample
+count of 1, signal changes take effect immediately without filtering.
 
 For a window of 3 and samples of 10%, 30%, and 50%, the calculated demand is
-30%. A subsequent 70% sample replaces the oldest sample, producing 50%.
+30%. A subsequent 70% sample replaces the oldest sample, producing 50%. Three
+consecutive periodic zero samples replace an old full window within up to 30
+seconds; the furnace may react earlier if the average reaches the threshold.
 
 Invalid demand clears the history. Changing the demand entity, scaling, or
 sample count, or restarting the integration, also resets the history. The
@@ -119,7 +123,7 @@ The device exposes **Active preset** and **Target temperature**, plus:
 
 | Diagnostic | Meaning |
 | --- | --- |
-| Control status | `disabled`, `waiting`, `ready`, or `error`, with error details. |
+| Control status | `disabled`, `waiting`, `ready`, or `error`, with error details and a waiting reason when applicable. |
 | Input demand | Raw numeric signal before scaling or filtering. |
 | Calculated valve demand | Scaled and filtered demand in percent. |
 | Valve position threshold | Configured furnace threshold in percent. |
@@ -144,22 +148,28 @@ actions.
 - Multiple-room furnace-demand aggregation is not supported.
 - Minimum times apply to the furnace only and use its switch's `last_changed`.
   A 10-second retry interval can add up to 10 seconds to a blocked transition.
+- When valid filtered demand calls for heat to stop, furnace-off control remains
+  independent of valve failures and pending valve requests, but still respects
+  the minimum on-time. A failed valve remains reported as an error.
 - Disabling control or unloading the integration leaves hardware unchanged;
   it does not force the furnace off or reset timers.
 - Invalid inputs and service failures are logged and shown in **Control status**.
-  There is no fallback heating demand or independent emergency shutdown.
+  Invalid demand leaves the furnace unchanged. A failed furnace switch is
+  retried but may remain on; check the observed switch state. There is no
+  independent emergency shutdown.
 - Remove or disable instances of any former thermostat blueprint/package
   before enabling this integration. Deleting their source files alone does
   not remove configured automation instances.
 
 ## Troubleshooting
 
-- **Integration or new controls missing:** install the updated integration files,
-  restart Home Assistant, and refresh the browser.
-- **Integration icon missing:** check that the installed integration includes
-  `brand/icon.png` and `brand/icon@2x.png`, then restart and refresh.
-- **Hardware does not respond:** check hardware enablement, input validity,
-  threshold, furnace minimum times, and **Control status**.
+- **Integration or new controls missing:** install the updated integration files, restart Home Assistant, and refresh the browser.
+- **Hardware does not respond:** check hardware enablement, input validity, threshold, furnace minimum times, and **Control status**.
+- **Furnace remains on:** compare input and calculated demand with the threshold,
+  inspect the Control status error and waiting reason, and check the observed
+  furnace state. A steady input may take a full filter window to replace older
+  samples. Switch off the furnace using its normal controls or emergency shutoff
+  if needed; contact a qualified HVAC technician if it cannot be switched off safely.
 - **Valve remains open after heating stops:** this is expected when
   **Reduce valve actuation** is enabled.
 

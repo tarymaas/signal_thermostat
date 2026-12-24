@@ -42,7 +42,8 @@ One device exposes:
   device page and edit the same settings as the integration's **Configure**
   dialog.
 - **Control status** (`sensor`, diagnostic): `disabled`, `waiting`, `ready`, or
-  `error`, with error details and the last computed demand percentage.
+  `error`, with error details, a waiting reason when applicable, and the last
+  computed demand percentage.
 - **Input demand** (`sensor`, diagnostic): the raw numeric demand signal before
   optional scaling.
 - **Calculated valve demand** (`sensor`, diagnostic): the demand after scaling
@@ -76,26 +77,34 @@ gate heating, or override the external signal.
 - Scaling defaults on; threshold defaults to 10%. The furnace is on strictly
   above the threshold and off at or below it.
 - **Moving average sample count** defaults to 1 (no filtering), and accepts
-  1-100 samples. It averages the current and most recent valid demand state
-  changes after scaling. The average uses available samples while filling; the
-  periodic retry and other entity changes do not add samples. Invalid demand
-  clears the history; changing the input, scaling, or sample count, or
-  restarting the integration, starts a new history. Filtering can delay both
-  furnace and valve response to changes.
+  1-100 samples. It samples the current valid demand after scaling every 10
+  seconds and averages the available samples while filling. State changes do
+  not add samples, except that a valid signal returning after invalid demand
+  starts a new window immediately. With sample count 1, signal changes take
+  effect immediately. Invalid demand clears the history; changing the input,
+  scaling, or sample count, or restarting the integration, starts a new history.
+  Filtering can delay furnace and valve response: three periodic samples replace
+  an old full three-sample window within up to 30 seconds.
 - **Reduce valve actuation** defaults off. When enabled, valve commands are
   skipped at or below the threshold, leaving the last valve position unchanged;
   commands above the threshold remain independent of furnace lockouts. This
   option does not force the valve closed when heating stops.
 - Minimum on and off times both default to 10 minutes and apply only to the
-  furnace. TRV demand is otherwise updated independently.
-- State changes trigger immediate evaluation. A 10-second check retries blocked
-  transitions using current demand, even without another signal change.
+  furnace. Valid demand at or below the threshold can switch the furnace off
+  after its minimum on-time even when the valve is unavailable, fails, or has
+  a pending service call. Furnace-on control still requires successful valve
+  control. Valve failures remain visible in Control status.
+- State changes trigger immediate evaluation. A 10-second check samples demand
+  and retries blocked transitions even without another signal change.
 - Timing uses the furnace switch's `last_changed`, including manual changes.
   Restarts or recovery from unavailability may restart the minimum-time window.
   The interval may add up to 10 seconds to a blocked transition.
 - Invalid/missing/unavailable entities, nonfinite/out-of-range demand, and service
-  failures log an error and appear in **Control status**. There is no fallback
-  heating demand or independent emergency shutdown. Corrected input retries.
+  failures log an error and appear in **Control status** with the affected
+  operation or entity when known. Invalid demand leaves the furnace unchanged.
+  A failed furnace switch is retried but may remain on; check the observed
+  switch state. There is no independent emergency shutdown. Corrected input
+  retries.
 - Disabling control or unloading the integration leaves physical outputs
   unchanged. It does not force the furnace off or reset its timers. Re-enabling
   resumes evaluation using current switch state and demand.

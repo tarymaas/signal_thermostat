@@ -58,6 +58,7 @@ class ControlStatusSensor(ThermostatEntity, SensorEntity):
     def extra_state_attributes(self) -> dict:
         return {
             "error": self.controller.error,
+            "waiting_reason": self.controller.waiting_reason,
             "demand_percent": self.controller.demand_percent,
             "furnace_entity": self.controller.settings.furnace,
         }

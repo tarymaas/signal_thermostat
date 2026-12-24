@@ -176,6 +176,8 @@ class FakeHass:
         self.is_running = True
         self.calls = []
         self.failure = None
+        self.failures = {}
+        self.switch_updates = True
         self.valve_hook = None
         self.entries = []
         self.services = SimpleNamespace(async_call=self.async_call)
@@ -194,13 +196,14 @@ class FakeHass:
     async def async_call(self, domain, service, data, *, blocking):
         assert blocking
         self.calls.append((domain, service, data))
-        if self.failure:
-            raise SimulatedHomeAssistantError(self.failure)
+        failure = self.failures.get((domain, service), self.failure)
+        if failure:
+            raise SimulatedHomeAssistantError(failure)
         if domain == "number":
             if self.valve_hook:
                 await self.valve_hook()
             self.values[data["entity_id"]] = state(data["value"], min=0, max=100)
-        else:
+        elif self.switch_updates:
             self.values[data["entity_id"]] = state(
                 "on" if service == "turn_on" else "off", elapsed=0
             )
@@ -429,11 +432,292 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(controller_module._LOGGER, level="ERROR"):
             await controller.async_evaluate()
         self.assertEqual(controller.status, "error")
-        self.assertEqual(controller.error, "valve service failed")
+        self.assertEqual(
+            controller.error, "Valve number.valve set_value failed: valve service failed"
+        )
         self.assertEqual(len(controller.hass.calls), 1)
         controller.hass.failure = None
         await controller.async_evaluate()
         self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_furnace_off_does_not_depend_on_valve(self):
+        for valve_problem in ("missing", "invalid", "failure"):
+            with self.subTest(valve_problem=valve_problem):
+                hass = FakeHass(signal="0", furnace="on")
+                if valve_problem == "missing":
+                    del hass.values["number.valve"]
+                elif valve_problem == "invalid":
+                    hass.values["number.valve"] = state("unavailable")
+                else:
+                    hass.values["number.valve"] = state(40, min=0, max=100)
+                    hass.failures[("number", "set_value")] = "device did not respond"
+                controller = self.make_controller(hass)
+                with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+                    await controller.async_evaluate()
+                self.assertEqual(hass.calls[0][:2], ("switch", "turn_off"))
+                self.assertEqual(hass.values["switch.furnace"].state, "off")
+                self.assertEqual(controller.status, "error")
+                self.assertIn("Valve number.valve", controller.error)
+
+    async def test_valve_failure_preserves_furnace_minimum_on_time(self):
+        hass = FakeHass(signal="0", furnace="on", elapsed=590)
+        hass.values["number.valve"] = state(40, min=0, max=100)
+        hass.failures[("number", "set_value")] = "device did not respond"
+        controller = self.make_controller(hass)
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await controller.async_evaluate()
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+        self.assertEqual(controller.status, "error")
+        hass.values["switch.furnace"].last_changed -= timedelta(seconds=10)
+        await controller.async_evaluate()
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        self.assertEqual(controller.status, "error")
+        self.assertIn("device did not respond", controller.error)
+
+    async def test_skipped_valve_does_not_clear_unresolved_valve_failure(self):
+        hass = FakeHass(signal="0.2", furnace="on")
+        hass.values["number.valve"] = state(40, min=0, max=100)
+        hass.failures[("number", "set_value")] = "device did not respond"
+        controller = self.make_controller(hass, reduce_valve_actuation=True)
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await controller.async_evaluate()
+        hass.values["sensor.demand"] = state("0")
+        await controller.async_evaluate()
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        self.assertEqual(controller.status, "error")
+        self.assertIn("Valve number.valve set_value failed", controller.error)
+
+    async def test_failed_furnace_off_is_reported_and_retried(self):
+        hass = FakeHass(signal="0", furnace="on")
+        hass.failures[("switch", "turn_off")] = "device did not respond"
+        controller = self.make_controller(hass)
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await controller.async_evaluate()
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+        self.assertEqual(controller.status, "error")
+        self.assertIn("Furnace switch.furnace turn_off failed", controller.error)
+        del hass.failures[("switch", "turn_off")]
+        await controller.async_evaluate()
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        self.assertIsNone(controller.error)
+        self.assertEqual(controller.status, "ready")
+
+    async def test_off_command_without_state_confirmation_stays_waiting(self):
+        hass = FakeHass(signal="0", furnace="on")
+        hass.switch_updates = False
+        controller = self.make_controller(hass)
+        await controller.async_evaluate()
+        status = sensor_module.ControlStatusSensor(controller, "status", "Status")
+        self.assertEqual(status.native_value, "waiting")
+        self.assertEqual(
+            status.extra_state_attributes["waiting_reason"],
+            "Awaiting furnace transition or state confirmation",
+        )
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+
+    async def test_invalid_demand_does_not_switch_off(self):
+        controller = self.make_controller(FakeHass(signal="unavailable", furnace="on"))
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            await controller.async_evaluate()
+        self.assertEqual(controller.hass.calls, [])
+        self.assertEqual(controller.hass.values["switch.furnace"].state, "on")
+        self.assertEqual(controller.status, "error")
+
+    async def test_invalid_demand_is_reported_during_pending_valve_call(self):
+        hass = FakeHass(signal="0.2", furnace="on")
+        controller = self.make_controller(hass)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            entered.set()
+            await release.wait()
+
+        hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        old = hass.values["sensor.demand"]
+        new = state("unavailable")
+        hass.values["sensor.demand"] = new
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            controller._async_state_changed(SimpleNamespace(data={
+                "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+            }))
+        self.assertEqual(controller.status, "error")
+        self.assertIn("Demand signal", controller.error)
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+        release.set()
+        await controller._evaluation_task
+        self.assertEqual(controller.status, "error")
+
+    async def test_inflight_valve_does_not_block_furnace_off(self):
+        hass = FakeHass(signal="0.2", furnace="on")
+        controller = self.make_controller(hass)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        old = hass.values["sensor.demand"]
+        new = state("0")
+        hass.values["sensor.demand"] = new
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+        }))
+        await asyncio.wait_for(controller._off_task, 1)
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        self.assertFalse(controller._evaluation_task.done())
+        release.set()
+        await controller._evaluation_task
+        self.assertFalse(any(call[:2] == ("switch", "turn_on") for call in hass.calls))
+
+    async def test_inflight_valve_off_retries_after_minimum_on_time(self):
+        hass = FakeHass(signal="0.2", furnace="on", elapsed=590)
+        controller = self.make_controller(hass)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        old = hass.values["sensor.demand"]
+        new = state("0")
+        hass.values["sensor.demand"] = new
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+        }))
+        await controller._off_task
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+        hass.values["switch.furnace"].last_changed -= timedelta(seconds=10)
+        controller._async_tick(None)
+        await asyncio.wait_for(controller._off_task, 1)
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        release.set()
+        await controller._evaluation_task
+
+    async def test_furnace_error_recovery_while_valve_call_is_pending(self):
+        hass = FakeHass(signal="0.2", furnace="on")
+        controller = self.make_controller(hass)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        old = hass.values["sensor.demand"]
+        new = state("0")
+        hass.values["sensor.demand"] = new
+        hass.failures[("switch", "turn_off")] = "device did not respond"
+        with self.assertLogs(controller_module._LOGGER, level="ERROR"):
+            controller._async_state_changed(SimpleNamespace(data={
+                "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+            }))
+            await controller._off_task
+        self.assertEqual(controller.status, "error")
+        del hass.failures[("switch", "turn_off")]
+        controller._async_tick(None)
+        await controller._off_task
+        self.assertEqual(controller.status, "waiting")
+        self.assertIsNone(controller.error)
+        self.assertEqual(hass.values["switch.furnace"].state, "off")
+        release.set()
+        await controller._evaluation_task
+
+    async def test_pending_independent_off_rechecks_changed_demand(self):
+        hass = FakeHass(signal="0.2", furnace="on")
+        controller = self.make_controller(hass)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        await controller._furnace_lock.acquire()
+        old = hass.values["sensor.demand"]
+        low = state("0")
+        hass.values["sensor.demand"] = low
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": old, "new_state": low,
+        }))
+        high = state("0.2")
+        hass.values["sensor.demand"] = high
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": low, "new_state": high,
+        }))
+        controller._furnace_lock.release()
+        await controller._off_task
+        self.assertEqual(hass.values["switch.furnace"].state, "on")
+        release.set()
+        await controller._evaluation_task
+        self.assertFalse(any(call[:2] == ("switch", "turn_off") for call in hass.calls))
+
+    async def test_unchanged_ticks_do_not_invalidate_inflight_valve_command(self):
+        controller = self.make_controller(
+            FakeHass(signal="0.2"), average_samples=3, minimum_off_minutes=0
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_valve():
+            controller.hass.valve_hook = None
+            entered.set()
+            await release.wait()
+
+        controller.hass.valve_hook = hold_valve
+        controller._schedule_evaluation()
+        await asyncio.wait_for(entered.wait(), 1)
+        controller._async_tick(None)
+        controller._async_tick(None)
+        release.set()
+        await controller._evaluation_task
+        self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_pending_independent_off_respects_disable_and_unload(self):
+        for action in ("disable", "unload"):
+            with self.subTest(action=action):
+                hass = FakeHass(signal="0.2", furnace="on")
+                controller = self.make_controller(hass)
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def hold_valve():
+                    entered.set()
+                    await release.wait()
+
+                hass.valve_hook = hold_valve
+                controller._schedule_evaluation()
+                await asyncio.wait_for(entered.wait(), 1)
+                old = hass.values["sensor.demand"]
+                new = state("0")
+                hass.values["sensor.demand"] = new
+                controller._async_state_changed(SimpleNamespace(data={
+                    "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+                }))
+                if action == "disable":
+                    controller.async_apply_settings(models.Settings.from_mapping(
+                        settings_data(enabled=False)
+                    ))
+                    release.set()
+                    await controller._evaluation_task
+                    await controller._off_task
+                else:
+                    await controller.async_stop()
+                self.assertEqual(hass.values["switch.furnace"].state, "on")
+                self.assertFalse(any(call[0] == "switch" for call in hass.calls))
 
     async def test_diagnostics_show_live_input_commands_and_observations_when_disabled(self):
         controller = self.make_controller(enabled=False)
@@ -538,7 +822,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                 await controller._evaluation_task
                 self.assertEqual(controller.hass.calls, [])
 
-    async def test_moving_average_tracks_changes_and_resets_on_invalid_input(self):
+    async def test_moving_average_samples_on_ticks_and_resets_on_invalid_input(self):
         controller = self.make_controller(
             FakeHass(signal="0.1"), enabled=False, average_samples=3
         )
@@ -557,14 +841,21 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(valve.native_value, 10)
         self.assertEqual(desired.native_value, "off")
         await change_signal("0.3")
+        self.assertEqual(valve.native_value, 10)
+        controller._async_tick(None)
+        await controller._evaluation_task
         self.assertEqual(valve.native_value, 20)
         self.assertEqual(desired.native_value, "on")
         await change_signal("0.5")
+        controller._async_tick(None)
+        await controller._evaluation_task
         self.assertEqual(valve.native_value, 30)
         await controller.async_evaluate()
         await controller.async_evaluate()
         self.assertEqual(valve.native_value, 30)
         await change_signal("0.7")
+        controller._async_tick(None)
+        await controller._evaluation_task
         self.assertEqual(valve.native_value, 50)
         await change_signal("unavailable")
         self.assertIsNone(valve.native_value)
@@ -592,9 +883,32 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             "entity_id": "sensor.demand", "old_state": old, "new_state": new,
         }))
         await controller._evaluation_task
+        controller._async_tick(None)
+        await controller._evaluation_task
         self.assertEqual(controller.demand_percent, 20)
         self.assertEqual(controller.hass.calls[-2][2]["value"], 20)
         self.assertEqual(controller.hass.calls[-1][:2], ("switch", "turn_on"))
+
+    async def test_three_periodic_zero_samples_clear_old_demand_and_switch_off(self):
+        hass = FakeHass(signal="0.321", furnace="on")
+        controller = self.make_controller(
+            hass, average_samples=3, reduce_valve_actuation=True,
+        )
+        old = hass.values["sensor.demand"]
+        new = state("0")
+        hass.values["sensor.demand"] = new
+        controller._async_state_changed(SimpleNamespace(data={
+            "entity_id": "sensor.demand", "old_state": old, "new_state": new,
+        }))
+        await controller._evaluation_task
+        for expected in (16.05, 10.7, 0):
+            controller._async_tick(None)
+            await controller._evaluation_task
+            self.assertAlmostEqual(controller.filtered_demand, expected)
+            self.assertEqual(
+                hass.values["switch.furnace"].state, "off" if expected == 0 else "on"
+            )
+        self.assertEqual(hass.calls[-1][:2], ("switch", "turn_off"))
 
     async def test_reduce_actuation_skips_valve_at_or_below_threshold(self):
         controller = self.make_controller(
@@ -654,6 +968,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             controller._async_state_changed(SimpleNamespace(data={
                 "entity_id": "sensor.demand", "old_state": old, "new_state": new,
             }))
+            controller._async_tick(None)
         release.set()
         await controller._evaluation_task
         self.assertEqual([call[:2] for call in controller.hass.calls], [
