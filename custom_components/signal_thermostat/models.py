@@ -15,11 +15,14 @@ from .const import (
     CONF_MIN_ON,
     CONF_REDUCE_VALVE_ACTUATION,
     CONF_SCALE,
+    CONF_SAMPLE_SECONDS,
     CONF_SIGNAL,
     CONF_THRESHOLD,
     CONF_TRV,
     CONF_UNIT,
     PRESET_IDS,
+    DEFAULT_SAMPLE_SECONDS,
+    MAX_SAMPLE_SECONDS,
 )
 
 
@@ -93,6 +96,7 @@ class Settings:
     presets: tuple[Preset, ...]
     average_samples: int
     reduce_valve_actuation: bool
+    sample_seconds: int
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "Settings":
@@ -122,6 +126,12 @@ class Settings:
         )
         if not samples.is_integer():
             raise SettingsError(CONF_AVERAGE_SAMPLES, "invalid_number")
+        sample_seconds = _number(
+            {CONF_SAMPLE_SECONDS: data.get(CONF_SAMPLE_SECONDS, DEFAULT_SAMPLE_SECONDS)},
+            CONF_SAMPLE_SECONDS, 1, MAX_SAMPLE_SECONDS,
+        )
+        if not sample_seconds.is_integer():
+            raise SettingsError(CONF_SAMPLE_SECONDS, "invalid_number")
         unit = data.get(CONF_UNIT)
         if unit not in ("\u00b0C", "\u00b0F"):
             raise SettingsError(CONF_UNIT, "invalid_unit")
@@ -153,6 +163,7 @@ class Settings:
             presets,
             int(samples),
             reduce_actuation,
+            int(sample_seconds),
         )
 
     @property

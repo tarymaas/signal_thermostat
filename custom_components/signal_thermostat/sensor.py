@@ -1,6 +1,6 @@
 """Active preset, target temperature and control diagnostics."""
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant
@@ -82,13 +82,16 @@ class DiagnosticSensor(ThermostatEntity, SensorEntity):
 
 
 class InputDemandSensor(DiagnosticSensor):
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
     @property
     def native_value(self) -> float | None:
-        return self._number(self.controller.settings.signal)
+        return self.controller.input_demand
 
 
 class CalculatedValveSensor(DiagnosticSensor):
     _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     def native_value(self) -> float | None:
@@ -106,14 +109,15 @@ class ValveThresholdSensor(DiagnosticSensor):
 class DesiredFurnaceSensor(DiagnosticSensor):
     @property
     def native_value(self) -> str | None:
-        demand = self._demand()
-        if demand is None:
+        desired = self.controller.desired_furnace_on
+        if desired is None:
             return None
-        return "on" if demand > self.controller.settings.threshold else "off"
+        return "on" if desired else "off"
 
 
 class ObservedValveSensor(DiagnosticSensor):
     _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     def native_value(self) -> float | None:

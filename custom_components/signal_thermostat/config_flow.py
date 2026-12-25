@@ -18,11 +18,14 @@ from .const import (
     CONF_MIN_ON,
     CONF_REDUCE_VALVE_ACTUATION,
     CONF_SCALE,
+    CONF_SAMPLE_SECONDS,
     CONF_SIGNAL,
     CONF_THRESHOLD,
     CONF_TRV,
     CONF_UNIT,
     DEFAULT_PRESETS,
+    DEFAULT_SAMPLE_SECONDS,
+    MAX_SAMPLE_SECONDS,
     DOMAIN,
     PRESET_IDS,
 )
@@ -35,6 +38,7 @@ def _defaults(unit: str) -> dict[str, Any]:
         CONF_SCALE: True,
         CONF_THRESHOLD: 10,
         CONF_AVERAGE_SAMPLES: 1,
+        CONF_SAMPLE_SECONDS: DEFAULT_SAMPLE_SECONDS,
         CONF_REDUCE_VALVE_ACTUATION: False,
         CONF_MIN_ON: 10,
         CONF_MIN_OFF: 10,
@@ -75,6 +79,9 @@ def _schema(values: dict[str, Any], unit: str, *, include_name: bool) -> probati
     )
     field(CONF_AVERAGE_SAMPLES, selector.NumberSelector(
         {"min": 1, "max": 100, "step": 1, "mode": "box"}
+    ))
+    field(CONF_SAMPLE_SECONDS, selector.NumberSelector(
+        {"min": 1, "max": MAX_SAMPLE_SECONDS, "step": 1, "mode": "box", "unit_of_measurement": "s"}
     ))
     field(CONF_REDUCE_VALVE_ACTUATION, selector.BooleanSelector())
     for key in (CONF_MIN_ON, CONF_MIN_OFF):

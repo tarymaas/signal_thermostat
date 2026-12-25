@@ -37,8 +37,10 @@ One device exposes:
 - **Hardware control** (`switch`): explicitly enable/disable physical control.
 - **Moving average sample count** (`number`, configuration): edit the filter
   window from 1 (no filtering) to 100 samples.
+- **Sample time** (`number`, configuration): sampling interval in seconds,
+  from 1 to 3600, default 60. Existing entries also default to 60 seconds.
 - **Reduce valve actuation** (`switch`, configuration): skip valve commands at
-  or below the threshold. Both controls appear under **Configuration** on the
+  or below the threshold. These controls appear under **Configuration** on the
   device page and edit the same settings as the integration's **Configure**
   dialog.
 - **Control status** (`sensor`, diagnostic): `disabled`, `waiting`, `ready`, or
@@ -77,28 +79,40 @@ gate heating, or override the external signal.
 - Scaling defaults on; threshold defaults to 10%. The furnace is on strictly
   above the threshold and off at or below it.
 - **Moving average sample count** defaults to 1 (no filtering), and accepts
-  1-100 samples. It samples the current valid demand after scaling every 10
-  seconds and averages the available samples while filling. State changes do
-  not add samples, except that a valid signal returning after invalid demand
-  starts a new window immediately. With sample count 1, signal changes take
-  effect immediately. Invalid demand clears the history; changing the input,
+  1-100 samples. It averages the available scaled samples while filling. Demand
+  is sampled once at startup and then once per **Sample time** (default 60
+  seconds). State changes do not add samples or trigger control evaluations,
+  even with sample count 1. Input demand and calculated outputs retain their
+  sampled values between ticks; hardware observations remain live. Invalid
+  demand clears the history on the next sampling tick. Changing the input,
   scaling, or sample count, or restarting the integration, starts a new history.
-  Filtering can delay furnace and valve response: three periodic samples replace
-  an old full three-sample window within up to 30 seconds.
+  Three zero samples replace an old full three-sample window within three
+  intervals (up to 180 seconds with the default interval).
+- Control-setting changes take effect on the next sample. Changing **Sample
+  time** restarts the timer without sampling immediately. Disabling hardware
+  control takes effect immediately and leaves physical outputs unchanged.
+- **Input demand** uses numeric measurement metadata for history graphs. Home
+  Assistant stores entity states as strings internally; this does not make the
+  controller's demand arithmetic string-based. Old categorical history may
+  remain visible after upgrading.
 - **Reduce valve actuation** defaults off. When enabled, valve commands are
   skipped at or below the threshold, leaving the last valve position unchanged;
-  commands above the threshold remain independent of furnace lockouts. This
-  option does not force the valve closed when heating stops.
+  commands above the threshold remain independent of furnace lockouts. Skipped
+  valve operations do not require a valid valve state and clear previous valve
+  operation errors that are no longer relevant. This option does not force the
+  valve closed when heating stops.
 - Minimum on and off times both default to 10 minutes and apply only to the
   furnace. Valid demand at or below the threshold can switch the furnace off
   after its minimum on-time even when the valve is unavailable, fails, or has
   a pending service call. Furnace-on control still requires successful valve
-  control. Valve failures remain visible in Control status.
-- State changes trigger immediate evaluation. A 10-second check samples demand
-  and retries blocked transitions even without another signal change.
+  control. Failures of required valve operations remain visible in Control status.
+- Each sampling tick retries blocked transitions even without another signal
+  change. Failed required device requests are still errors; increasing sample
+  time reduces request frequency but cannot repair an unresponsive device.
 - Timing uses the furnace switch's `last_changed`, including manual changes.
   Restarts or recovery from unavailability may restart the minimum-time window.
-  The interval may add up to 10 seconds to a blocked transition.
+  The sample interval may add up to one interval to a blocked transition
+  (60 seconds by default), excluding hardware response delays.
 - Invalid/missing/unavailable entities, nonfinite/out-of-range demand, and service
   failures log an error and appear in **Control status** with the affected
   operation or entity when known. Invalid demand leaves the furnace unchanged.

@@ -13,6 +13,7 @@
           "scale_signal": "Multiply demand by 100 (0-1 to percent)",
           "threshold": "Furnace threshold",
           "average_samples": "Moving average sample count",
+          "sample_seconds": "Sample time (seconds)",
           "reduce_valve_actuation": "Reduce valve actuation",
           "minimum_on_minutes": "Minimum furnace on time",
           "minimum_off_minutes": "Minimum furnace off time",
@@ -46,7 +47,7 @@
     "step": {
       "init": {
         "title": "Signal Thermostat settings",
-        "description": "Changes apply immediately. Disabling hardware control leaves physical outputs unchanged. Preset names and temperatures can be changed here; active preset and temperatures are also exposed as controls on the device page.",
+        "description": "Control changes take effect on the next sample. Disabling hardware control takes effect immediately and leaves physical outputs unchanged. Sample time defaults to 60 seconds. Preset names and temperatures can be changed here; active preset and temperatures are also exposed as controls on the device page.",
         "data": {
           "signal_entity": "Demand signal",
           "trv_entity": "TRV valve-opening number",
@@ -54,6 +55,7 @@
           "scale_signal": "Multiply demand by 100 (0-1 to percent)",
           "threshold": "Furnace threshold",
           "average_samples": "Moving average sample count",
+          "sample_seconds": "Sample time (seconds)",
           "reduce_valve_actuation": "Reduce valve actuation",
           "minimum_on_minutes": "Minimum furnace on time",
           "minimum_off_minutes": "Minimum furnace off time",

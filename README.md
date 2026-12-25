@@ -70,6 +70,7 @@ Demand signal -> Scaling -> Moving average -> Valve demand / furnace decision
 | Multiply demand by 100 | On | Converts a 0-1 signal to percent; when off, expects 0-100. |
 | Furnace threshold | 10% | Heating is requested strictly above this value, not at equality. |
 | Moving average sample count | 1 | Averages 1-100 recent demand samples; 1 disables filtering. |
+| Sample time | 60 seconds | Samples demand and calculates control outputs every 1-3600 seconds. |
 | Reduce valve actuation | Off | Skips valve commands at or below the threshold. |
 | Minimum furnace on time | 10 minutes | Delays an off transition until the minimum on time has elapsed. |
 | Minimum furnace off time | 10 minutes | Delays an on transition until the minimum off time has elapsed. |
@@ -83,7 +84,7 @@ The default Celsius presets are:
 Fahrenheit installations receive converted defaults.
 
 All settings are available through the integration's **Configure** dialog.
-**Moving average sample count** and **Reduce valve actuation** also appear in
+**Moving average sample count**, **Sample time**, and **Reduce valve actuation** also appear in
 the device page's **Configuration** section. Preset selection, preset
 temperatures, and hardware enablement are exposed as controls.
 
@@ -91,16 +92,23 @@ Settings and control selections persist across Home Assistant restarts.
 
 ### Moving average
 
-The filter samples the current valid demand after scaling every 10 seconds. It
-starts with the current demand and uses available samples until the window is
-full. Signal and hardware state changes do not add samples; a valid signal
-returning after an invalid one starts a new window immediately. With a sample
-count of 1, signal changes take effect immediately without filtering.
+Demand is sampled once at startup, then once per configured **Sample time**
+(60 seconds by default). Input demand, calculated valve demand, and desired
+furnace state retain their sampled values between ticks. Signal changes and
+hardware feedback do not trigger sampling or extra control evaluations, even
+with a sample count of 1. Hardware observations remain live.
+
+The filter averages the available scaled samples while filling. Invalid demand
+is detected on a sampling tick and clears the history; the next valid sample
+starts a new window. Control-setting changes take effect on the next tick;
+disabling hardware control takes effect immediately without switching hardware.
+Changing sample time restarts the timer without taking an extra sample.
 
 For a window of 3 and samples of 10%, 30%, and 50%, the calculated demand is
 30%. A subsequent 70% sample replaces the oldest sample, producing 50%. Three
-consecutive periodic zero samples replace an old full window within up to 30
-seconds; the furnace may react earlier if the average reaches the threshold.
+consecutive periodic zero samples replace an old full window within three
+sample intervals (up to 180 seconds with the default interval); the furnace may
+react earlier if the average reaches the threshold.
 
 Invalid demand clears the history. Changing the demand entity, scaling, or
 sample count, or restarting the integration, also resets the history. The
@@ -134,6 +142,9 @@ The device exposes **Active preset** and **Target temperature**, plus:
 Diagnostics remain available while hardware control is disabled. Missing or
 invalid inputs produce unknown values rather than substitute demand.
 Calculated values describe intent, not confirmation that hardware acted.
+Input demand is a numeric measurement sensor; Home Assistant still stores entity
+states as strings internally. Measurement metadata enables numeric history
+graphs. Existing categorical history may remain visible after upgrading.
 
 Home Assistant assigns entity IDs. Use the IDs shown on the device page in
 automations, including `select.select_option`, `number.set_value`, and switch
@@ -147,10 +158,13 @@ actions.
   automations.
 - Multiple-room furnace-demand aggregation is not supported.
 - Minimum times apply to the furnace only and use its switch's `last_changed`.
-  A 10-second retry interval can add up to 10 seconds to a blocked transition.
+  Retries occur on the sampling interval, which can add up to one interval to a
+  blocked transition (60 seconds by default), excluding hardware response delays.
 - When valid filtered demand calls for heat to stop, furnace-off control remains
   independent of valve failures and pending valve requests, but still respects
-  the minimum on-time. A failed valve remains reported as an error.
+  the minimum on-time. Failed required valve operations remain errors. When
+  reduced valve actuation skips the valve, its availability is not required and
+  a previous valve-operation error is no longer an active control error.
 - Disabling control or unloading the integration leaves hardware unchanged;
   it does not force the furnace off or reset timers.
 - Invalid inputs and service failures are logged and shown in **Control status**.
@@ -165,6 +179,10 @@ actions.
 
 - **Integration or new controls missing:** install the updated integration files, restart Home Assistant, and refresh the browser.
 - **Hardware does not respond:** check hardware enablement, input validity, threshold, furnace minimum times, and **Control status**.
+- **Frequent control errors:** inspect the sensor's `error` attribute for the
+  affected entity and operation. Failed required device requests remain errors;
+  a slower sample time reduces request frequency but cannot repair an unresponsive
+  device. With reduced valve actuation, low demand does not require valve access.
 - **Furnace remains on:** compare input and calculated demand with the threshold,
   inspect the Control status error and waiting reason, and check the observed
   furnace state. A steady input may take a full filter window to replace older
